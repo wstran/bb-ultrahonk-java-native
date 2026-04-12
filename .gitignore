@@ -1,0 +1,17 @@
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+*.class
+*.log
+.idea/
+*.iml
+.DS_Store
+
+# Native Barretenberg static archives — downloaded by `./gradlew downloadNativeLibs`
+# (too large for git, version-pinned by URL in build.gradle)
+native/lib/**/libbb-external.a
+
+# JNI shared libraries — built by `./gradlew buildJniShim`
+src/main/resources/native/**/libbb_jni.dylib
+src/main/resources/native/**/libbb_jni.so
+src/main/resources/native/**/bb_jni.dll

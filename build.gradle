@@ -1,0 +1,307 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'bb.ultrahonk'
+version = '0.1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+
+    withSourcesJar()
+    withJavadocJar()
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'com.google.code.gson:gson:2.11.0'
+    implementation 'org.msgpack:msgpack-core:0.9.8'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+}
+
+// ---------------------------------------------------------------------------
+// Native JNI shim build
+// ---------------------------------------------------------------------------
+//
+// The JNI shim wraps the bundled `libbb-external.a` static archive into a
+// platform-specific shared library that Java can load via System.load().
+// One shared library is produced per target platform under
+// src/main/resources/native/<platform>/.
+//
+// Currently this script builds the shim for the host platform only. To build
+// other targets, run the same compile command with a cross-compilation
+// toolchain (clang for the target triple) and matching `libbb-external.a`
+// from the corresponding platform tarball under native/lib/<platform>/.
+
+def hostPlatform = computeHostPlatform()
+
+def jniShimDir = file("src/main/resources/native/${hostPlatform}")
+
+def jniShimFile = file("${jniShimDir}/${jniLibName(hostPlatform)}")
+
+def staticArchive = file("native/lib/${hostPlatform}/libbb-external.a")
+
+def jniSource = file('src/main/cpp/bb_jni.cpp')
+
+def bbVersion = 'v4.2.0-aztecnr-rc.2'
+
+def downloadNativeLibs = tasks.register('downloadNativeLibs') {
+    outputs.file(staticArchive)
+
+    doLast {
+        if (staticArchive.exists()) {
+            println "[downloadNativeLibs] already present: ${staticArchive}"
+
+            return
+        }
+
+        staticArchive.parentFile.mkdirs()
+
+        def tarballName = "barretenberg-static-${platformToTarballSuffix(hostPlatform)}.tar.gz"
+
+        def url = "https://github.com/AztecProtocol/aztec-packages/releases/download/${bbVersion}/${tarballName}"
+
+        def tarball = new File(staticArchive.parentFile, tarballName)
+
+        println "[downloadNativeLibs] downloading ${url}"
+
+        new URL(url).withInputStream { input ->
+            tarball.withOutputStream { out ->
+                out << input
+            }
+        }
+
+        def proc = new ProcessBuilder('tar', '-xf', tarball.absolutePath, '-C', staticArchive.parentFile.absolutePath)
+            .redirectErrorStream(true)
+            .start()
+
+        def output = proc.inputStream.text
+
+        int code = proc.waitFor()
+
+        if (code != 0) {
+            throw new GradleException("tar -xf failed (exit ${code}):\n${output}")
+        }
+
+        tarball.delete()
+
+        if (!staticArchive.exists()) {
+            throw new GradleException("After extracting ${tarballName}, expected ${staticArchive} but it was not found")
+        }
+
+        println "[downloadNativeLibs] extracted ${staticArchive}"
+    }
+}
+
+def buildJni = tasks.register('buildJniShim') {
+    dependsOn downloadNativeLibs
+
+    inputs.file(jniSource)
+    inputs.file(staticArchive)
+    outputs.file(jniShimFile)
+
+    doLast {
+
+        jniShimDir.mkdirs()
+
+        def jdkInclude = findJdkIncludeDir()
+
+        def args = []
+
+        args += ['clang++', '-std=c++20', '-O2', '-fPIC']
+
+        if (hostPlatform.startsWith('macos')) {
+            args += ['-dynamiclib']
+        } else {
+            args += ['-shared']
+        }
+
+        args += [
+            '-I', "${jdkInclude}",
+            '-I', "${jdkInclude}/${jdkOsSubdir()}",
+            jniSource.absolutePath,
+            '-L', staticArchive.parentFile.absolutePath,
+            '-lbb-external',
+            '-lc++',
+            '-o', jniShimFile.absolutePath,
+        ]
+
+        if (hostPlatform.startsWith('macos')) {
+            args += ['-framework', 'CoreFoundation']
+        }
+
+        println "[buildJniShim] ${args.join(' ')}"
+
+        List<String> argList = args.collect { it.toString() }
+
+        def proc = new ProcessBuilder(argList).redirectErrorStream(true).start()
+
+        def output = proc.inputStream.text
+
+        int code = proc.waitFor()
+
+        if (code != 0) {
+            throw new GradleException("clang++ failed (exit ${code}):\n${output}")
+        }
+
+        println "[buildJniShim] built ${jniShimFile} (${(jniShimFile.length() / (1024 * 1024)).round(1)} MB)"
+    }
+}
+
+tasks.named('processResources') { dependsOn buildJni }
+tasks.named('compileJava') { dependsOn buildJni }
+tasks.named('sourcesJar') { dependsOn buildJni }
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-Xlint:deprecation']
+}
+
+javadoc {
+    options.addStringOption('Xdoclint:none', '-quiet')
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+
+    jvmArgs '-Xmx2g'
+
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+        showStandardStreams = true
+    }
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+
+            pom {
+                name = 'bb-ultrahonk-java-native'
+                description = 'Java SDK for Barretenberg UltraHonk via native FFI (BN254, KZG)'
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+def computeHostPlatform() {
+    def os = System.getProperty('os.name').toLowerCase()
+    def arch = System.getProperty('os.arch').toLowerCase()
+
+    if (os.contains('mac') || os.contains('darwin')) {
+        return arch.contains('aarch64') || arch.contains('arm') ? 'macos-arm64' : 'macos-x86_64'
+    }
+
+    if (os.contains('linux')) {
+        return arch.contains('aarch64') || arch.contains('arm') ? 'linux-arm64' : 'linux-x86_64'
+    }
+
+    if (os.contains('windows')) {
+        return 'windows-x86_64'
+    }
+
+    throw new GradleException("Unsupported host OS: ${os}")
+}
+
+def platformToTarballSuffix(platform) {
+    switch (platform) {
+        case 'macos-arm64':   return 'arm64-darwin'
+        case 'macos-x86_64':  return 'amd64-darwin'
+        case 'linux-arm64':   return 'arm64-linux'
+        case 'linux-x86_64':  return 'amd64-linux'
+        case 'windows-x86_64': return 'amd64-windows'
+        default: throw new GradleException("Unknown platform: ${platform}")
+    }
+}
+
+def jniLibName(platform) {
+    if (platform.startsWith('macos')) return 'libbb_jni.dylib'
+    if (platform.startsWith('linux')) return 'libbb_jni.so'
+    if (platform.startsWith('windows')) return 'bb_jni.dll'
+    throw new GradleException("Unknown platform: ${platform}")
+}
+
+def jdkOsSubdir() {
+    def os = System.getProperty('os.name').toLowerCase()
+
+    if (os.contains('mac') || os.contains('darwin')) return 'darwin'
+    if (os.contains('linux')) return 'linux'
+    if (os.contains('windows')) return 'win32'
+
+    throw new GradleException("Unknown OS for JDK include subdir: ${os}")
+}
+
+def findJdkIncludeDir() {
+    def envHome = System.getenv('JAVA_HOME')
+
+    def candidates = []
+
+    if (envHome != null && !envHome.isEmpty()) {
+        candidates << "${envHome}/include"
+    }
+
+    String home = System.getProperty('user.home')
+
+    candidates += [
+        "${home}/.antigravity/extensions/redhat.java-1.53.0-darwin-arm64/jre/21.0.10-macosx-aarch64/include",
+        "${home}/.gradle/jdks",
+        "/Library/Java/JavaVirtualMachines",
+        "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/include",
+    ]
+
+    for (String c : candidates) {
+        File f = file(c)
+
+        if (f.exists()) {
+            File jni = new File(f, 'jni.h')
+
+            if (jni.exists()) {
+                return f.absolutePath
+            }
+
+            // Try recursive search
+            File found = findFileRecursive(f, 'jni.h', 6)
+
+            if (found != null) {
+                return found.parentFile.absolutePath
+            }
+        }
+    }
+
+    throw new GradleException(
+        "Could not locate jni.h. Set JAVA_HOME to a JDK installation that includes the headers.")
+}
+
+def findFileRecursive(File dir, String name, int maxDepth) {
+    if (maxDepth <= 0 || !dir.isDirectory()) return null
+
+    File[] children = dir.listFiles()
+
+    if (children == null) return null
+
+    for (File c : children) {
+        if (c.isFile() && c.name == name) return c
+    }
+
+    for (File c : children) {
+        if (c.isDirectory()) {
+            File found = findFileRecursive(c, name, maxDepth - 1)
+
+            if (found != null) return found
+        }
+    }
+
+    return null
+}
